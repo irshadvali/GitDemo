@@ -1,0 +1,244 @@
+
+name: Android Build and Google Play Upload
+
+on:
+  push:
+    branches:
+      - main 
+      # newYml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-build:
+    name: Build Android AAB and Upload to Google Play
+    runs-on: ubuntu-latest
+  
+    environment: production
+    steps:
+      # 1. Checkout source code
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Setup Node.js
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # 3. Setup Java
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # 4. Install dependencies
+      - name: Install dependencies
+        run: npm ci
+
+      # 5. Generate Android project if missing
+      - name: Prepare Android project
+        run: |
+          set -euo pipefail
+
+          if [ ! -d android ]; then
+            echo "Generating Android project using Expo Prebuild..."
+            npx expo prebuild --platform android --no-install
+          fi
+
+          test -f android/gradlew
+          test -f android/app/build.gradle
+
+          echo "Android project ready."
+
+      # 6. Decode and verify Android upload keystore
+      - name: Configure Android signing
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          test -n "$KEYSTORE" || { echo "ANDROID_KEYSTORE_BASE64 missing"; exit 1; }
+          test -n "$STORE_PASSWORD" || { echo "ANDROID_KEYSTORE_PASSWORD missing"; exit 1; }
+          test -n "$KEY_ALIAS" || { echo "ANDROID_KEY_ALIAS missing"; exit 1; }
+          test -n "$KEY_PASSWORD" || { echo "ANDROID_KEY_PASSWORD missing"; exit 1; }
+
+          mkdir -p android/app
+
+          printf '%s' "$KEYSTORE" | base64 --decode > android/app/upload-keystore.jks
+
+          test -s android/app/upload-keystore.jks
+
+          keytool -list \
+            -keystore android/app/upload-keystore.jks \
+            -storepass "$STORE_PASSWORD" \
+            -alias "$KEY_ALIAS" > /dev/null
+
+          echo "Android keystore verified."
+
+      # 7. Configure release signing automatically
+      - name: Configure release signing
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import re
+          from pathlib import Path
+
+          path = Path("android/app/build.gradle")
+          content = path.read_text()
+
+          # Locate the Android block
+          android_match = re.search(r'\bandroid\s*\{', content)
+
+          if not android_match:
+              raise SystemExit("ERROR: Android block not found.")
+
+          # Add signing configuration if it does not already exist
+          if "githubUpload" not in content:
+              signing = """
+              signingConfigs {
+                  githubUpload {
+                      storeFile file("upload-keystore.jks")
+                      storePassword System.getenv("STORE_PASSWORD")
+                      keyAlias System.getenv("KEY_ALIAS")
+                      keyPassword System.getenv("KEY_PASSWORD")
+                  }
+              }
+              """
+
+              insert_at = android_match.end()
+              content = content[:insert_at] + "\n" + signing + content[insert_at:]
+
+          # Locate buildTypes
+          build_types = re.search(r'\bbuildTypes\s*\{', content)
+
+          if not build_types:
+              raise SystemExit("ERROR: buildTypes block not found.")
+
+          # Locate release block inside buildTypes
+          release = re.search(
+              r'\brelease\s*\{',
+              content[build_types.end():]
+          )
+
+          if not release:
+              raise SystemExit("ERROR: release block not found.")
+
+          start = build_types.end() + release.start()
+          opening = content.find("{", start)
+
+          depth = 0
+          closing = -1
+
+          for i in range(opening, len(content)):
+              if content[i] == "{":
+                  depth += 1
+              elif content[i] == "}":
+                  depth -= 1
+
+                  if depth == 0:
+                      closing = i
+                      break
+
+          if closing == -1:
+              raise SystemExit("ERROR: Invalid release block.")
+
+          release_body = content[opening + 1:closing]
+
+          # Remove any existing release signingConfig assignment
+          release_body = re.sub(
+              r'^\s*signingConfig\s+signingConfigs\.\w+\s*$',
+              '',
+              release_body,
+              flags=re.MULTILINE
+          )
+
+          # Set upload signing configuration
+          release_body = (
+              "\n                signingConfig signingConfigs.githubUpload\n"
+              + release_body
+          )
+
+          content = (
+              content[:opening + 1]
+              + release_body
+              + content[closing:]
+          )
+
+          path.write_text(content)
+
+          print("Release signing configured successfully.")
+          PY
+
+      # 8. Verify signing configuration
+      - name: Verify Android signing
+        run: |
+          set -euo pipefail
+
+          test -s android/app/upload-keystore.jks
+
+          grep -q 'githubUpload' android/app/build.gradle
+
+          grep -q 'signingConfig signingConfigs.githubUpload' android/app/build.gradle
+
+          echo "Keystore exists."
+          echo "Release signing configuration verified."
+
+      # 9. Build Android AAB
+      - name: Build Android AAB
+        working-directory: android
+        env:
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          chmod +x gradlew
+
+          ./gradlew :app:bundleRelease \
+            --no-daemon \
+            --stacktrace
+
+      # 10. Verify generated AAB
+      - name: Verify generated AAB
+        run: |
+          set -euo pipefail
+
+          AAB="android/app/build/outputs/bundle/release/app-release.aab"
+
+          if [ ! -s "$AAB" ]; then
+            echo "ERROR: AAB not generated"
+            exit 1
+          fi
+
+          ls -lh "$AAB"
+
+          echo "AAB generated successfully."
+
+      # 11. Upload AAB artifact to GitHub
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-aab
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 14
+
+      # 12. Upload AAB to Google Play
+    #   - name: Upload to Google Play
+    #     uses: r0adkll/upload-google-play@v1
+    #     with:
+    #       serviceAccountJsonPlainText: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+    #       packageName: com.irshadvali.valcalc
+    #       releaseFiles: android/app/build/outputs/bundle/release/app-release.aab
+    #       track: internal
+    #       status: completed
